@@ -16,3 +16,7 @@ def main() -> None:
     if args.output:
         torch.save(tensors, args.output)
         print(f"Saved to {args.output}")
+
+
+if __name__ == "__main__":
+    main()
