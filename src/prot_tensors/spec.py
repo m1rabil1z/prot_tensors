@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 from pathlib import Path
+import random
 import re
 import yaml
 from prot_tensors.vocab import AA_1_TO_3, AA_3_TO_IDX, UNK_AA
@@ -29,7 +30,8 @@ class StructureGroupSpec:
 @dataclass
 class BindingTypeSpec:
     chain_id: str
-    binding: str | list[int] = "all"
+    binding: str | list[int] | None = None
+    not_binding: str | list[int] | None = None
 
 
 @dataclass
@@ -59,13 +61,32 @@ def parse_res_index(value: int | str | list[int] | None) -> list[int] | None:
         return None
     if isinstance(value, int):
         return [value]
-    if isinstance(value, list):
-        return [int(x) for x in value]
-    text = str(value).strip()
-    if ".." in text:
-        start_s, end_s = text.split("..", 1)
-        return list(range(int(start_s), int(end_s) + 1))
-    return [int(text)]
+    if isinstance(value, (list, tuple)):
+        out: list[int] = []
+        for x in value:
+            out.extend(parse_res_index(x))
+        return out
+    out = []
+    for part in str(value).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ".." in part:
+            lo_s, hi_s = part.split("..", 1)
+            if not lo_s.strip() or not hi_s.strip():
+                raise ValueError(f"open-ended res_index not supported: {part!r}")
+            out.extend(range(int(lo_s), int(hi_s) + 1))
+        else:
+            out.append(int(part))
+    return out
+
+
+def parse_selector(value) -> str | list[int] | None:
+    if value is None:
+        return None
+    if isinstance(value, str) and value.strip().lower() == "all":
+        return "all"
+    return parse_res_index(value)
 
 
 def parse_design_sequence(seq_str: str) -> list[tuple[int, float]]:
@@ -95,13 +116,50 @@ def parse_design_sequence(seq_str: str) -> list[tuple[int, float]]:
     return tokens
 
 
+def parse_design_sequence_mapped(
+    seq_str: str, rng: random.Random | None = None
+) -> tuple[list[tuple[int, float]], dict[int, int]]:
+    rng = rng or random.Random()
+    tokens: list[tuple[int, float]] = []
+    spec_to_actual: dict[int, int] = {}
+    spec_pos = 0
+    pattern = re.compile(r"(\d+\.\.\d+|\d+|[A-Za-z]+)")
+    for match in pattern.finditer(str(seq_str).strip()):
+        part = match.group(1)
+        if ".." in part:
+            lo_s, hi_s = part.split("..", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            new = [(UNK_AA, 1.0)] * rng.randint(lo, hi)
+            spec_count = lo
+        elif part.isdigit():
+            new = [(UNK_AA, 1.0)] * int(part)
+            spec_count = len(new)
+        else:
+            new = []
+            for ch in part.upper():
+                if ch in AA_1_TO_3:
+                    new.append((AA_3_TO_IDX[AA_1_TO_3[ch]], 0.0))
+                else:
+                    new.append((UNK_AA, 1.0))
+            spec_count = len(new)
+        for k in range(spec_count):
+            spec_to_actual[spec_pos + k + 1] = len(tokens) + k + 1
+        spec_pos += spec_count
+        tokens.extend(new)
+    return tokens, spec_to_actual
+
+
 def load_spec(path: str | Path) -> BoltzGenSpec:
     with open(path, "r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
 
     spec = BoltzGenSpec()
 
-    for entry in raw.get("sequences", []):
+    entries = raw.get("sequences", raw.get("entities"))
+    if entries is None:
+        raise ValueError("spec must contain 'sequences' or 'entities'")
+
+    for entry in entries:
         if "protein" in entry:
             p = entry["protein"]
             spec.proteins.append(
@@ -144,7 +202,8 @@ def load_spec(path: str | Path) -> BoltzGenSpec:
                 bt_list.append(
                     BindingTypeSpec(
                         chain_id=str(ch["id"]),
-                        binding=ch.get("binding", "all"),
+                        binding=parse_selector(ch.get("binding")),
+                        not_binding=parse_selector(ch.get("not_binding")),
                     )
                 )
 

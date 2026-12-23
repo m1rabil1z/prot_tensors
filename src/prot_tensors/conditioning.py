@@ -15,33 +15,16 @@ def compute_binding_type(
 ) -> torch.Tensor:
     binding_type = torch.full((n_tokens,), BINDING_UNSPECIFIED, dtype=torch.long)
 
-    if explicit_specs:
-        for bt in explicit_specs:
-            if bt.binding == "all":
-                for i in range(n_tokens):
-                    if chain_names[i] == bt.chain_id:
-                        binding_type[i] = BINDING_YES
-            elif bt.binding == "none":
-                for i in range(n_tokens):
-                    if chain_names[i] == bt.chain_id:
-                        binding_type[i] = BINDING_NO
-            elif isinstance(bt.binding, list):
-                target_res = set(int(x) for x in bt.binding)
-                for i in range(n_tokens):
-                    if chain_names[i] == bt.chain_id and int(residue_indices[i].item()) in target_res:
-                        binding_type[i] = BINDING_YES
-        return binding_type
-
-    design_atom_mask = design_mask[atom_to_token] == 1.0
-    target_atom_mask = ~design_atom_mask
-    if design_atom_mask.any() and target_atom_mask.any():
-        d_coords = coords[design_atom_mask]
-        t_coords = coords[target_atom_mask]
-        t_tokens = atom_to_token[target_atom_mask]
-        dists = torch.cdist(t_coords, d_coords)
-        in_contact = dists.min(dim=1).values < contact_cutoff
-        contact_tokens = torch.unique(t_tokens[in_contact])
-        binding_type[contact_tokens] = BINDING_YES
+    for bt in explicit_specs or []:
+        for sel, value in ((bt.binding, BINDING_YES), (bt.not_binding, BINDING_NO)):
+            if sel is None:
+                continue
+            res_set = None if sel == "all" else set(int(x) for x in sel)
+            for i in range(n_tokens):
+                if design_mask[i].item() != 0.0 or chain_names[i] != bt.chain_id:
+                    continue
+                if res_set is None or int(residue_indices[i].item()) in res_set:
+                    binding_type[i] = value
 
     return binding_type
 
@@ -55,31 +38,19 @@ def compute_structure_group_conditioning(
     chain_names: list[str],
     residue_indices: torch.Tensor,
     group_specs: list[StructureGroupSpec] | None = None,
+    atom_resolved_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     structure_group = torch.zeros(n_tokens, dtype=torch.long)
 
     if group_specs:
-        next_group_id = 1
-        id_map: dict[str, int] = {}
         for sg in group_specs:
-            if sg.visibility == 0:
-                res_set = set(sg.res_index) if sg.res_index is not None else None
-                for i in range(n_tokens):
-                    if chain_names[i] != sg.id:
-                        continue
-                    if res_set is None or int(residue_indices[i].item()) in res_set:
-                        structure_group[i] = 0
-            else:
-                if sg.id not in id_map:
-                    id_map[sg.id] = next_group_id
-                    next_group_id += 1
-                gid = id_map[sg.id]
-                res_set = set(sg.res_index) if sg.res_index is not None else None
-                for i in range(n_tokens):
-                    if chain_names[i] != sg.id:
-                        continue
-                    if res_set is None or int(residue_indices[i].item()) in res_set:
-                        structure_group[i] = gid
+            res_set = set(sg.res_index) if sg.res_index is not None else None
+            gid = sg.visibility
+            for i in range(n_tokens):
+                if chain_names[i] != sg.id:
+                    continue
+                if res_set is None or int(residue_indices[i].item()) in res_set:
+                    structure_group[i] = gid
     else:
         chain_to_gid: dict[str, int] = {}
         next_gid = 1
@@ -90,6 +61,11 @@ def compute_structure_group_conditioning(
                     chain_to_gid[cname] = next_gid
                     next_gid += 1
                 structure_group[i] = chain_to_gid[cname]
+
+    if atom_resolved_mask is not None:
+        resolved_tok = torch.zeros(n_tokens, dtype=torch.bool)
+        resolved_tok[atom_to_token[atom_resolved_mask > 0]] = True
+        structure_group[~resolved_tok] = 0
 
     pair_dist_mask = (
         (structure_group[:, None] == structure_group[None, :])

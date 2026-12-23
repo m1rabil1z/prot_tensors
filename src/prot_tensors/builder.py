@@ -1,3 +1,4 @@
+import random
 from pathlib import Path
 import torch
 from prot_tensors.conditioning import (
@@ -12,13 +13,14 @@ from prot_tensors.spec import (
     BoltzGenSpec,
     StructureGroupSpec,
     load_spec,
-    parse_design_sequence,
+    parse_design_sequence_mapped,
 )
 from prot_tensors.vocab import (
     AA_3_TO_IDX,
     ATOM14_BACKBONE,
     ATOM14_VIRTUAL_COUNTS,
     ELEMENT_TO_IDX,
+    IDX_TO_ATOM_NAMES,
     UNK_AA,
     UNK_ELEMENT,
 )
@@ -87,7 +89,41 @@ def _append_atom14_virtual_residue(
     return start_atom, start_atom + 2
 
 
-def build_from_spec(spec: BoltzGenSpec, base_dir: Path | None = None) -> dict[str, torch.Tensor]:
+def _append_fixed_residue_atoms(
+    r_idx: int,
+    token_idx: int,
+    atom_coords: list[list[float]],
+    atom_elements: list[int],
+    atom_charges: list[float],
+    atom_name_chars: list[list[int]],
+    atom_resolved_mask: list[float],
+    atom_to_token: list[int],
+    atom_lookup: dict[tuple[str, int, str], int],
+    chain_id: str,
+    res_num: int,
+) -> tuple[int, int]:
+    n_atom = c_atom = -1
+    for name in IDX_TO_ATOM_NAMES.get(r_idx, list(ATOM14_BACKBONE)):
+        atom_coords.append([0.0, 0.0, 0.0])
+        atom_elements.append(ELEMENT_TO_IDX.get(name[0], UNK_ELEMENT))
+        atom_charges.append(0.0)
+        atom_name_chars.append(_encode_atom_name(name))
+        atom_resolved_mask.append(0.0)
+        atom_to_token.append(token_idx)
+        idx = len(atom_coords) - 1
+        atom_lookup[(chain_id, res_num, name)] = idx
+        if name == "N":
+            n_atom = idx
+        elif name == "C":
+            c_atom = idx
+    return n_atom, c_atom
+
+
+def build_from_spec(
+    spec: BoltzGenSpec, base_dir: Path | None = None, seed: int | None = None
+) -> dict[str, torch.Tensor]:
+    rng = random.Random(seed)
+    spec_pos_maps: dict[str, dict[int, int]] = {}
     res_types: list[list[float]] = []
     residue_indices: list[int] = []
     asym_ids: list[int] = []
@@ -122,7 +158,12 @@ def build_from_spec(spec: BoltzGenSpec, base_dir: Path | None = None) -> dict[st
             fpath = base_dir / fpath
         chains = load_structure(fpath, chains=file_spec.include_chains or None)
         all_binding_specs.extend(file_spec.binding_types)
-        all_sg_specs.extend(file_spec.structure_groups)
+        if file_spec.structure_groups:
+            all_sg_specs.extend(file_spec.structure_groups)
+        else:
+            all_sg_specs.extend(
+                StructureGroupSpec(id=cname, visibility=1) for cname, _ in chains
+            )
 
         seq_to_eid: dict[tuple[str, ...], int] = {}
         for cname, poly in chains:
@@ -192,10 +233,11 @@ def build_from_spec(spec: BoltzGenSpec, base_dir: Path | None = None) -> dict[st
             next_asym_id += 1
 
     for prot_spec in spec.proteins:
-        parsed = parse_design_sequence(prot_spec.sequence)
+        parsed, spec_to_actual = parse_design_sequence_mapped(prot_spec.sequence, rng)
         if not parsed:
             continue
         cname = prot_spec.id
+        spec_pos_maps[cname] = spec_to_actual
         eid = next_entity_id
         next_entity_id += 1
 
@@ -218,7 +260,10 @@ def build_from_spec(spec: BoltzGenSpec, base_dir: Path | None = None) -> dict[st
             if prev_tok is not None:
                 token_bond_edges.append((prev_tok, token_cursor))
 
-            cur_n_atom, cur_c_atom = _append_atom14_virtual_residue(
+            append_fn = (
+                _append_atom14_virtual_residue if d_flag == 1.0 else _append_fixed_residue_atoms
+            )
+            cur_n_atom, cur_c_atom = append_fn(
                 r_idx=r_idx,
                 token_idx=token_cursor,
                 atom_coords=atom_coords,
@@ -250,14 +295,19 @@ def build_from_spec(spec: BoltzGenSpec, base_dir: Path | None = None) -> dict[st
 
         next_asym_id += 1
 
+    def _resolve_atom(ref: tuple[str, int, str]) -> int:
+        cname, pos, aname = ref
+        pos = spec_pos_maps.get(cname, {}).get(pos, pos)
+        idx = atom_lookup.get((cname, pos, aname))
+        if idx is None:
+            raise ValueError(f"bond atom not found: {ref} (resolved residue {pos})")
+        return idx
+
     for b in spec.bonds:
-        a1 = atom_lookup.get(b.atom1)
-        a2 = atom_lookup.get(b.atom2)
-        if a1 is not None and a2 is not None:
-            atom_bond_edges.append((a1, a2))
-            t1 = atom_to_token[a1]
-            t2 = atom_to_token[a2]
-            token_bond_edges.append((t1, t2))
+        a1 = _resolve_atom(b.atom1)
+        a2 = _resolve_atom(b.atom2)
+        atom_bond_edges.append((a1, a2))
+        token_bond_edges.append((atom_to_token[a1], atom_to_token[a2]))
 
     n_tok = token_cursor
     n_atom = len(atom_coords)
@@ -301,6 +351,7 @@ def build_from_spec(spec: BoltzGenSpec, base_dir: Path | None = None) -> dict[st
         chain_names=chain_names,
         residue_indices=r_idx_t,
         group_specs=all_sg_specs or None,
+        atom_resolved_mask=res_mask_t,
     )
 
     ss_type_t, design_ss_mask_t = compute_ss_conditioning(
@@ -331,7 +382,7 @@ def build_from_spec(spec: BoltzGenSpec, base_dir: Path | None = None) -> dict[st
     }
 
 
-def build_from_yaml(yaml_path: str | Path) -> dict[str, torch.Tensor]:
+def build_from_yaml(yaml_path: str | Path, seed: int | None = None) -> dict[str, torch.Tensor]:
     path = Path(yaml_path)
     spec = load_spec(path)
-    return build_from_spec(spec, base_dir=path.parent)
+    return build_from_spec(spec, base_dir=path.parent, seed=seed)

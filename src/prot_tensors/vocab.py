@@ -59,3 +59,24 @@ SS_CHAR_TO_IDX = {
     "C": SS_LOOP,
     "L": SS_LOOP,
 }
+
+_ATOM14_SIDECHAIN_NAMES = {
+    "GLY": [], "ALA": ["CB"], "CYS": ["CB", "SG"], "SER": ["CB", "OG"],
+    "PRO": ["CB", "CG", "CD"], "THR": ["CB", "OG1", "CG2"],
+    "VAL": ["CB", "CG1", "CG2"], "ILE": ["CB", "CG1", "CG2", "CD1"],
+    "ASN": ["CB", "CG", "OD1", "ND2"], "ASP": ["CB", "CG", "OD1", "OD2"],
+    "LEU": ["CB", "CG", "CD1", "CD2"], "MET": ["CB", "CG", "SD", "CE"],
+    "GLN": ["CB", "CG", "CD", "OE1", "NE2"], "GLU": ["CB", "CG", "CD", "OE1", "OE2"],
+    "LYS": ["CB", "CG", "CD", "CE", "NZ"],
+    "HIS": ["CB", "CG", "ND1", "CD2", "CE1", "NE2"],
+    "PHE": ["CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ"],
+    "ARG": ["CB", "CG", "CD", "NE", "CZ", "NH1", "NH2"],
+    "TYR": ["CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ", "OH"],
+    "TRP": ["CB", "CG", "CD1", "CD2", "NE1", "CE2", "CE3", "CZ2", "CZ3", "CH2"],
+}
+
+IDX_TO_ATOM_NAMES = {
+    AA_3_TO_IDX[aa]: ["N", "CA", "C", "O"] + sc
+    for aa, sc in _ATOM14_SIDECHAIN_NAMES.items()
+    if aa in AA_3_TO_IDX
+}
